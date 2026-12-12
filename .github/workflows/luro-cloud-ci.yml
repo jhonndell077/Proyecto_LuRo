@@ -1,0 +1,85 @@
+name: LuRo CI y Firebase de prueba
+on:
+  push:
+    branches: ['luro/cloud-ci']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: luro-cloud-ci
+  cancel-in-progress: false
+
+jobs:
+  tests:
+    if: github.ref == 'refs/heads/luro/cloud-ci'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - run: node --test tests/phase1/*.test.cjs
+      - run: grep -Fq 'no contiene datos ni conexiones de LuRo' deploy-proof/index.html
+
+  preview:
+    needs: tests
+    if: github.ref == 'refs/heads/luro/cloud-ci' && vars.LURO_ENABLE_CLOUD_PREVIEW == 'true'
+    environment: luro-firebase-preview
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      STAGING_PROJECT: ${{ vars.LURO_STAGING_PROJECT }}
+      WIF_PROVIDER: ${{ vars.LURO_STAGING_WIF_PROVIDER }}
+      DEPLOYER: ${{ vars.LURO_STAGING_DEPLOYER }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Aislar el destino y preparar artefacto sin datos reales
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$STAGING_PROJECT" =~ ^luro-control-ci-[a-z0-9]{4,12}$ ]]
+          [[ "$DEPLOYER" == "luro-hosting-ci@$STAGING_PROJECT.iam.gserviceaccount.com" ]]
+          [[ "$WIF_PROVIDER" =~ ^projects/[0-9]+/locations/global/workloadIdentityPools/[-a-z0-9]+/providers/[-a-z0-9]+$ ]]
+          release="$(mktemp -d)"
+          mkdir "$release/public"
+          test -f deploy-proof/index.html && test ! -L deploy-proof/index.html
+          cp deploy-proof/index.html "$release/public/index.html"
+          jq -n --arg commit "$GITHUB_SHA" --arg run "$GITHUB_RUN_ID" '{commit:$commit, run:$run, ambiente:"prueba"}' > "$release/public/release.json"
+          jq -n --arg site "$STAGING_PROJECT" '{hosting:{site:$site, public:"public", headers:[{source:"**",headers:[{key:"Cache-Control",value:"no-store"},{key:"Content-Security-Policy",value:"default-src '\''none'\''; base-uri '\''none'\''; frame-ancestors '\''none'\''"}]}]}}' > "$release/firebase.json"
+          printf 'RELEASE_DIR=%s\n' "$release" >> "$GITHUB_ENV"
+          npm install --global firebase-tools@15.39.0 --no-audit --no-fund
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093
+        with:
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.DEPLOYER }}
+          project_id: ${{ env.STAGING_PROJECT }}
+      - name: Publicar solo en canal de prueba y verificar el mismo commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RELEASE_DIR"
+          firebase hosting:channel:deploy cloud-ci --project "$STAGING_PROJECT" --expires 7d --no-authorized-domains --non-interactive --json > result.json
+          url="$(jq -er --arg s "$STAGING_PROJECT" '.result[$s].url' result.json)"
+          [[ "$url" == "https://$STAGING_PROJECT--cloud-ci-"*.web.app ]]
+          for i in {1..6}; do
+            if curl --proto '=https' -fsS --max-time 15 "$url/release.json" -o served.json && cmp -s public/release.json served.json; then
+              printf 'Versión verificada: %s\n\n%s\n' "$GITHUB_SHA" "$url" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo 'La URL publicada no devolvió el commit esperado.' >&2
+          exit 1
